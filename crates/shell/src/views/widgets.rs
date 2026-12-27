@@ -8,7 +8,6 @@ use smooth_core::i18n::{capital, plural, tr, weekday, weekday_short};
 use smooth_core::usage::{seats, Plan, Window};
 use smooth_core::{rect, Rect};
 use smooth_platform::media::{Button, Cmd, Player};
-use smooth_platform::power::Mode;
 use smooth_platform::wins::Win;
 
 const PAD: f32 = 18.0;
@@ -33,9 +32,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
                 let s = &st.stats.sensors;
                 let gpu_h = if s.gpu_mem_total > 0 { 114.0 } else { 82.0 };
                 let pwr_h = if st.battery_health.is_some() { 86.0 } else { 68.0 };
-                let mode_h = if st.mode.is_some() { 10.0 + 58.0 } else { 0.0 };
-                let hint_h = if s.cpu_temp.is_none() { 36.0 } else { 0.0 };
-                (356.0, (PAD * 2.0 + 30.0 + 92.0 + 10.0 + 82.0 + 10.0 + gpu_h + 10.0 + pwr_h + mode_h + hint_h).min(max))
+                (356.0, (PAD * 2.0 + 30.0 + 92.0 + 10.0 + 82.0 + 10.0 + gpu_h + 10.0 + pwr_h).min(max))
             }
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
@@ -303,20 +300,6 @@ fn sensors_panel(ui: &mut Ui, mut a: Rect) {
         let cyc = if h.cycles > 0 { format!(" · {} {}", h.cycles, tr("cycles")) } else { String::new() };
         let line = format!("{}: {}% ({} / {}{})", tr("Battery health"), h.health_pct(), wh(h.full_mwh), wh(h.design_mwh), cyc);
         ui.text(&line, q, 11.5, 400, c.faint);
-    }
-
-    // 1-click Power Mode selector
-    if let Some(m) = st.mode {
-        a.cut_top(10.0);
-        ui.text(tr("Mode"), a.cut_top(20.0).inset(4.0, 0.0), 12.0, 600, c.dim);
-        a.cut_top(2.0);
-        let items: Vec<_> = [Mode::Efficiency, Mode::Balanced, Mode::Performance].into_iter().map(|x| (super::quick::mode_name(x).to_string(), x == m, Act::Mode(x))).collect();
-        ui.segments(a.cut_top(36.0), &items);
-    }
-
-    if s.cpu_temp.is_none() {
-        a.cut_top(8.0);
-        ui.para(tr("CPU temperature needs Core Temp or HWiNFO (Shared Memory) on Windows."), a, 11.5, c.faint);
     }
 }
 
