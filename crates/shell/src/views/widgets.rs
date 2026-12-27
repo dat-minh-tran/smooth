@@ -28,6 +28,12 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
         }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
+            Island::Sensors => {
+                let s = &st.stats.sensors;
+                let gpu_h = if s.gpu_mem_total > 0 { 114.0 } else { 82.0 };
+                let hint_h = if s.cpu_temp.is_none() { 38.0 } else { 0.0 };
+                (356.0, PAD * 2.0 + 30.0 + 82.0 + 10.0 + gpu_h + 10.0 + 68.0 + hint_h)
+            }
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
@@ -76,7 +82,14 @@ pub fn draw(ui: &mut Ui, w: &What) {
             top(ui, a, true);
         }
         Island::Cpu => {
-            title(ui, &mut a, tr("Processor"), "");
+            let s = &st.stats.sensors;
+            let right = match (s.cpu_temp, s.cpu_watts) {
+                (Some(t), Some(w)) => format!("{} · {}", temp_c(t), watts(w)),
+                (Some(t), None) => temp_c(t),
+                (None, Some(w)) => watts(w),
+                (None, None) => String::new(),
+            };
+            title(ui, &mut a, tr("Processor"), &right);
             let mut r = a.cut_top(80.0);
             a.cut_top(12.0);
             ui.card(r);
@@ -89,6 +102,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.p.chart(r, &h, 2.0, load_color(&c, st.stats.cpu), true);
             top(ui, a, false);
         }
+        Island::Sensors => sensors_panel(ui, a),
         Island::Network => {
             title(ui, &mut a, tr("Network"), if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name });
             let r = a.cut_top(138.0);
@@ -158,6 +172,93 @@ pub fn draw(ui: &mut Ui, w: &What) {
             }
         }
         _ => {}
+    }
+}
+
+fn sensors_panel(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let s = &st.stats.sensors;
+    let total = s.total_watts().map(watts).unwrap_or_else(|| "—".into());
+    title(ui, &mut a, tr("Thermal & Power"), &total);
+
+    // CPU card
+    let r = a.cut_top(82.0);
+    a.cut_top(10.0);
+    ui.card(r);
+    let mut q = r.inset(14.0, 11.0);
+    let mut head = q.cut_top(20.0);
+    ui.p.icon(g::CPU, head.cut_left(18.0), 14.0, c.accent);
+    head.cut_left(6.0);
+    ui.right(&percent(st.stats.cpu), head.cut_right(44.0), 12.5, 600, c.dim);
+    ui.text("CPU", head, 13.5, 600, c.text);
+    q.cut_top(6.0);
+    let cols = q.columns(2, 10.0);
+    ui.text(tr("Temperature"), rect(cols[0].x, cols[0].y, cols[0].w, 15.0), 11.5, 400, c.faint);
+    let (ct, ct_col) = s.cpu_temp.map_or(("—".into(), c.dim), |t| (temp_c(t), temp_color(&c, t)));
+    ui.text(&ct, rect(cols[0].x, cols[0].y + 15.0, cols[0].w, 20.0), 15.0, 600, ct_col);
+    ui.text(tr("Power draw"), rect(cols[1].x, cols[1].y, cols[1].w, 15.0), 11.5, 400, c.faint);
+    let cw = s.cpu_watts.map(watts).unwrap_or_else(|| "—".into());
+    ui.text(&cw, rect(cols[1].x, cols[1].y + 15.0, cols[1].w, 20.0), 15.0, 600, c.text);
+
+    // GPU card
+    let has_vram = s.gpu_mem_total > 0;
+    let r = a.cut_top(if has_vram { 114.0 } else { 82.0 });
+    a.cut_top(10.0);
+    ui.card(r);
+    let mut q = r.inset(14.0, 11.0);
+    let mut head = q.cut_top(20.0);
+    ui.p.icon(g::SCREEN, head.cut_left(18.0), 14.0, c.accent);
+    head.cut_left(6.0);
+    let gload = s.gpu_load.map(percent).unwrap_or_else(|| "—".into());
+    ui.right(&gload, head.cut_right(44.0), 12.5, 600, c.dim);
+    let gname = if s.gpu_name.is_empty() { "GPU" } else { &s.gpu_name };
+    ui.text(gname, head, 13.5, 600, c.text);
+    q.cut_top(6.0);
+    let row = q.cut_top(36.0);
+    let cols = row.columns(2, 10.0);
+    ui.text(tr("Temperature"), rect(cols[0].x, cols[0].y, cols[0].w, 15.0), 11.5, 400, c.faint);
+    let (gt, gt_col) = s.gpu_temp.map_or(("—".into(), c.dim), |t| (temp_c(t), temp_color(&c, t)));
+    ui.text(&gt, rect(cols[0].x, cols[0].y + 15.0, cols[0].w, 20.0), 15.0, 600, gt_col);
+    ui.text(tr("Power draw"), rect(cols[1].x, cols[1].y, cols[1].w, 15.0), 11.5, 400, c.faint);
+    let gw = s.gpu_watts.map(watts).unwrap_or_else(|| "—".into());
+    ui.text(&gw, rect(cols[1].x, cols[1].y + 15.0, cols[1].w, 20.0), 15.0, 600, c.text);
+    if has_vram {
+        q.cut_top(6.0);
+        let mut vr = q.cut_top(16.0);
+        ui.right(&format!("{} / {}", bytes(s.gpu_mem_used), bytes(s.gpu_mem_total)), vr.cut_right(140.0), 11.5, 400, c.dim);
+        ui.text("VRAM", vr, 11.5, 400, c.faint);
+        let b = rect(q.x, q.bottom() - 6.0, q.w, 6.0);
+        let v = (s.gpu_mem_used as f32 / s.gpu_mem_total.max(1) as f32).clamp(0.0, 1.0);
+        ui.p.fill(b, 3.0, c.track);
+        ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), b.h), 3.0, load_color(&c, v));
+    }
+
+    // Total power card
+    let r = a.cut_top(68.0);
+    ui.card(r);
+    let mut q = r.inset(14.0, 11.0);
+    let mut head = q.cut_top(22.0);
+    ui.p.icon(g::BOLT, head.cut_left(18.0), 14.0, c.accent);
+    head.cut_left(6.0);
+    ui.right(&total, head.cut_right(90.0), 15.0, 600, c.text);
+    ui.text(tr("Total power"), head, 13.5, 600, c.text);
+    q.cut_top(4.0);
+    let mut parts = vec![];
+    if let Some(w) = s.cpu_watts {
+        parts.push(format!("CPU {}", watts(w)));
+    }
+    if let Some(w) = s.gpu_watts {
+        parts.push(format!("GPU {}", watts(w)));
+    }
+    if let Some(w) = s.battery_watts {
+        let lbl = if w < 0.0 { tr("Discharging") } else { tr("Charging") };
+        parts.push(format!("{lbl} {}", watts(w.abs())));
+    }
+    ui.text(&parts.join(" · "), q, 12.0, 400, c.dim);
+
+    if s.cpu_temp.is_none() {
+        a.cut_top(8.0);
+        ui.para(tr("CPU temperature needs Core Temp or HWiNFO (Shared Memory) on Windows."), a, 11.5, c.faint);
     }
 }
 

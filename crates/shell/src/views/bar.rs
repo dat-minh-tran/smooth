@@ -87,6 +87,20 @@ fn detail(st: &State, i: Island) -> String {
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
+        Island::Sensors => {
+            let x = &s.sensors;
+            let mut parts = vec![];
+            if let Some(t) = x.cpu_temp {
+                parts.push(format!("CPU {}", temp_c(t)));
+            }
+            if let Some(t) = x.gpu_temp {
+                parts.push(format!("GPU {}", temp_c(t)));
+            }
+            if let Some(w) = x.total_watts() {
+                parts.push(watts(w));
+            }
+            parts.join(", ")
+        }
         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
             DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
             DiskShows::Activity => format!("{}: {} {}", d.letter, percent(d.busy), tr("active")),
@@ -129,6 +143,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         }),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
+        Island::Sensors => w("Thermal & Power"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
@@ -175,6 +190,26 @@ pub fn limit(ai: &Ai, used: f32) -> String {
 }
 pub fn speed(v: f64) -> String {
     format!("{}/s", bytes(v as u64))
+}
+pub fn temp_c(t: f32) -> String {
+    format!("{:.0}°C", t)
+}
+pub fn temp_color(c: &Palette, t: f32) -> Color {
+    if t >= 85.0 {
+        c.bad
+    } else if t >= 70.0 {
+        c.warn
+    } else {
+        c.text
+    }
+}
+pub fn watts(w: f32) -> String {
+    let s = if w >= 100.0 { format!("{w:.0}") } else { format!("{w:.1}") };
+    let s = if smooth_core::i18n::decimal_comma() { s.replace('.', ",") } else { s };
+    format!("{s} W")
+}
+pub fn watts_short(w: f32) -> String {
+    format!("{:.0} W", w)
 }
 
 fn gauge(f: &mut Flow, v: f32, glyph: char) {
@@ -339,6 +374,39 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 }
                 ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, v), true);
             });
+        }
+        Island::Sensors => {
+            let x = &st.stats.sensors;
+            let mut any = false;
+            if let Some(t) = x.cpu_temp {
+                f.icon(g::CPU, 14.0, c.dim);
+                f.gap(5.0);
+                f.sized(&temp_c(t), "88°C", 13.0, 600, temp_color(&c, t));
+                any = true;
+            }
+            if let Some(t) = x.gpu_temp {
+                if any {
+                    f.gap(9.0);
+                }
+                f.icon(g::SCREEN, 14.0, c.dim);
+                f.gap(5.0);
+                f.sized(&temp_c(t), "88°C", 13.0, 600, temp_color(&c, t));
+                any = true;
+            }
+            if let Some(w) = x.total_watts() {
+                if any {
+                    f.gap(9.0);
+                }
+                f.icon(g::BOLT, 14.0, c.accent);
+                f.gap(4.0);
+                f.sized(&watts_short(w), "88 W", 13.0, 600, c.text);
+                any = true;
+            }
+            if !any {
+                f.icon(g::BOLT, 14.0, c.dim);
+                f.gap(6.0);
+                f.text("—", 13.0, 400, c.dim);
+            }
         }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
