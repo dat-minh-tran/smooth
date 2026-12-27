@@ -211,6 +211,16 @@ pub fn watts(w: f32) -> String {
 pub fn watts_short(w: f32) -> String {
     format!("{:.0} W", w)
 }
+pub fn ghz(g: f32) -> String {
+    let s = format!("{g:.2}");
+    let s = if smooth_core::i18n::decimal_comma() { s.replace('.', ",") } else { s };
+    format!("{s} GHz")
+}
+pub fn wh(mwh: u32) -> String {
+    let s = format!("{:.1}", mwh as f32 / 1000.0);
+    let s = if smooth_core::i18n::decimal_comma() { s.replace('.', ",") } else { s };
+    format!("{s} Wh")
+}
 
 fn gauge(f: &mut Flow, v: f32, glyph: char) {
     let c = f.c;

@@ -314,21 +314,31 @@ impl<'a, 'p> Ui<'a, 'p> {
         s.glow = None;
         self.edit(a, f, placeholder, size);
     }
-    /// The text of a field, its selection and caret.
+    /// The text of a field, its selection, IME composition, and caret.
     pub fn edit(&mut self, a: Rect, f: Field, placeholder: &str, size: f32) {
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
         let secret = f == Field::WifiPassword;
         let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
-        let shown = mask(t.text.clone());
+        let ime = if on && !secret && !self.st.ime.is_empty() { self.st.ime.as_str() } else { "" };
+        let (sel_a, sel_b) = t.selection();
+        let (shown, caret, ime_span) = if ime.is_empty() {
+            let shown = mask(t.text.clone());
+            let caret = self.p.measure(&mask(t.before(t.caret)), size, 400);
+            (shown, caret, None)
+        } else {
+            let head = t.before(sel_a);
+            let tail: String = t.text.chars().skip(sel_b).collect();
+            let pre_l = self.p.measure(&head, size, 400);
+            let pre_r = self.p.measure(&format!("{head}{ime}"), size, 400);
+            (format!("{head}{ime}{tail}"), pre_r, Some((pre_l, pre_r)))
+        };
         if shown.is_empty() {
             self.text(placeholder, a, size, 400, self.c.faint);
         }
         let x = |at: usize| self.p.measure(&mask(t.before(at)), size, 400);
-        let caret = x(t.caret);
-        let marked = t.selection();
-        let marked = (marked.0 != marked.1).then(|| (x(marked.0), x(marked.1)));
+        let marked = (ime.is_empty() && sel_a != sel_b).then(|| (x(sel_a), x(sel_b)));
         // Keep the caret in view.
         let shift = (caret - a.w + 4.0).max(0.0);
         self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size));
@@ -338,6 +348,9 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
         if !shown.is_empty() {
             self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
+        }
+        if let Some((l, r)) = ime_span {
+            self.p.fill(rect(a.x + l - shift, a.cy() + size * 0.68, (r - l).max(2.0), 1.6), 0.8, self.c.accent);
         }
         self.p.unclip();
         if on {

@@ -52,6 +52,7 @@ pub enum Msg {
     Files(String, Vec<os::files::Hit>),
     Weather(Option<Weather>),
     Towns(Vec<Town>),
+    Rates(std::collections::HashMap<String, f64>),
     Events(Vec<Event>),
     Github(Vec<(Date, u8, u32)>),
     Limits(Vec<Plan>, Found),
@@ -310,6 +311,27 @@ pub fn towns(link: &Link, name: &str) {
     let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=6&language={lang}&name={}", smooth_core::search::encode(name));
     let link = link.clone();
     thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
+}
+/// Fetch daily USD exchange rates (cached locally for 24 h), only when a currency query is typed.
+pub fn rates(link: &Link) {
+    let link = link.clone();
+    thread("rates", move || {
+        let cache = data_dir().join("rates.json");
+        let fresh = cache.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < Duration::from_secs(86_400));
+        let json = if fresh {
+            std::fs::read_to_string(&cache).ok()
+        } else {
+            os::web::get("https://open.er-api.com/v6/latest/USD")
+                .ok()
+                .inspect(|j| {
+                    let _ = smooth_core::store::write_atomic(&cache, j.as_bytes());
+                })
+                .or_else(|| std::fs::read_to_string(&cache).ok())
+        };
+        if let Some(map) = json.as_deref().and_then(smooth_core::convert::parse_rates) {
+            link.send(Msg::Rates(map));
+        }
+    });
 }
 /// Calendars from last year to next year; a calendar that cannot be fetched keeps its last copy.
 pub fn calendars(link: &Link, urls: Vec<String>) {

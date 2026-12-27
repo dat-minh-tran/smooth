@@ -196,6 +196,8 @@ pub struct App {
     used: (String, i64),
     /// The last notification shown, and when.
     said: (String, Instant),
+    /// Last overheat warning time (cooled down when temp drops below 82 °C).
+    overheat_at: Option<Instant>,
     /// How many times in a row the screens could not be set up.
     failed: u32,
     pub tray_click: Option<(usize, Instant)>,
@@ -295,6 +297,7 @@ impl App {
             listening: false,
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
+            overheat_at: None,
             failed: 0,
             tray_click: None,
             starting: vec![],
@@ -904,17 +907,53 @@ impl App {
             Msg::Stats(s, top) => {
                 st.cpu.push_back(s.cpu);
                 st.traffic.push_back((s.down as f32, s.up as f32));
+                st.temp_hist.push_back(s.sensors.max_temp().unwrap_or(0.0));
+                st.watts_hist.push_back(s.sensors.total_watts().unwrap_or(0.0));
                 while st.cpu.len() > 60 {
                     st.cpu.pop_front();
                 }
                 while st.traffic.len() > 60 {
                     st.traffic.pop_front();
                 }
+                while st.temp_hist.len() > 60 {
+                    st.temp_hist.pop_front();
+                }
+                while st.watts_hist.len() > 60 {
+                    st.watts_hist.pop_front();
+                }
+                if s.sensors.battery_health.is_some() {
+                    st.battery_health = s.sensors.battery_health;
+                }
+                let warn = s.sensors.max_temp().map(|t| (t, s.sensors.cpu_temp, s.sensors.gpu_temp));
                 st.stats = s;
                 if let Some(t) = top {
                     st.top = t;
                 }
                 self.dirty |= topic::STATS;
+                if let Some((t, ct, gt)) = warn {
+                    if t >= 88.0 {
+                        if self.overheat_at.is_none_or(|at| at.elapsed() > Duration::from_secs(180)) {
+                            self.overheat_at = Some(Instant::now());
+                            let who = match (ct, gt) {
+                                (Some(c), Some(g)) if c >= g => format!("CPU {}", crate::views::bar::temp_c(c)),
+                                (_, Some(g)) => format!("GPU {}", crate::views::bar::temp_c(g)),
+                                (Some(c), None) => format!("CPU {}", crate::views::bar::temp_c(c)),
+                                _ => crate::views::bar::temp_c(t),
+                            };
+                            self.say(tr("High temperature"), &who);
+                        }
+                    } else if t < 82.0 {
+                        self.overheat_at = None;
+                    }
+                }
+            }
+            Msg::Rates(r) => {
+                st.rates = r;
+                if self.shown.panel.as_ref().map(|p| &p.what) == Some(&What::Start) {
+                    let q = st.draft(Field::Search).to_string();
+                    st.results = crate::search::results(st, &q);
+                    self.dirty |= topic::SEARCH;
+                }
             }
             Msg::Copied(c) => self.copied(c),
             Msg::Dragged => self.drag_on(),
@@ -1555,6 +1594,9 @@ impl App {
             What::Quick(q) => {
                 self.st.mode = power::mode();
                 self.st.plans = power::plans();
+                if self.st.battery_health.is_none() {
+                    self.st.battery_health = smooth_platform::sensors::battery_health();
+                }
                 let _ = self.to.light.send(power::Cmd::Refresh);
                 match q {
                     Quick::Wifi | Quick::Bluetooth => {
@@ -1575,6 +1617,12 @@ impl App {
                 self.screen_time();
             }
             What::Widget(Island::Memory | Island::Cpu | Island::Sensors | Island::Disk | Island::Network) => {
+                if *w == What::Widget(Island::Sensors) {
+                    self.st.mode = power::mode();
+                    if self.st.battery_health.is_none() {
+                        self.st.battery_health = smooth_platform::sensors::battery_health();
+                    }
+                }
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }

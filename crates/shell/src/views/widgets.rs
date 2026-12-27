@@ -8,6 +8,7 @@ use smooth_core::i18n::{capital, plural, tr, weekday, weekday_short};
 use smooth_core::usage::{seats, Plan, Window};
 use smooth_core::{rect, Rect};
 use smooth_platform::media::{Button, Cmd, Player};
+use smooth_platform::power::Mode;
 use smooth_platform::wins::Win;
 
 const PAD: f32 = 18.0;
@@ -31,8 +32,10 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::Sensors => {
                 let s = &st.stats.sensors;
                 let gpu_h = if s.gpu_mem_total > 0 { 114.0 } else { 82.0 };
-                let hint_h = if s.cpu_temp.is_none() { 38.0 } else { 0.0 };
-                (356.0, PAD * 2.0 + 30.0 + 82.0 + 10.0 + gpu_h + 10.0 + 68.0 + hint_h)
+                let pwr_h = if st.battery_health.is_some() { 86.0 } else { 68.0 };
+                let mode_h = if st.mode.is_some() { 10.0 + 58.0 } else { 0.0 };
+                let hint_h = if s.cpu_temp.is_none() { 36.0 } else { 0.0 };
+                (356.0, (PAD * 2.0 + 30.0 + 92.0 + 10.0 + 82.0 + 10.0 + gpu_h + 10.0 + pwr_h + mode_h + hint_h).min(max))
             }
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
@@ -83,13 +86,17 @@ pub fn draw(ui: &mut Ui, w: &What) {
         }
         Island::Cpu => {
             let s = &st.stats.sensors;
-            let right = match (s.cpu_temp, s.cpu_watts) {
-                (Some(t), Some(w)) => format!("{} · {}", temp_c(t), watts(w)),
-                (Some(t), None) => temp_c(t),
-                (None, Some(w)) => watts(w),
-                (None, None) => String::new(),
-            };
-            title(ui, &mut a, tr("Processor"), &right);
+            let mut parts = vec![];
+            if let Some(g) = s.cpu_ghz {
+                parts.push(ghz(g));
+            }
+            if let Some(t) = s.cpu_temp {
+                parts.push(temp_c(t));
+            }
+            if let Some(w) = s.cpu_watts {
+                parts.push(watts(w));
+            }
+            title(ui, &mut a, tr("Processor"), &parts.join(" · "));
             let mut r = a.cut_top(80.0);
             a.cut_top(12.0);
             ui.card(r);
@@ -181,6 +188,36 @@ fn sensors_panel(ui: &mut Ui, mut a: Rect) {
     let total = s.total_watts().map(watts).unwrap_or_else(|| "—".into());
     title(ui, &mut a, tr("Thermal & Power"), &total);
 
+    // Live 60-sample chart (Temperature + Power)
+    let chart_r = a.cut_top(92.0);
+    a.cut_top(10.0);
+    ui.card(chart_r);
+    let max_t = s.max_temp();
+    let t_col = max_t.map_or(c.warn, |t| if t >= 85.0 { c.bad } else { c.warn });
+    let w_peak = st.watts_hist.iter().copied().fold(60.0f32, f32::max);
+    let mut th: Vec<f32> = st.temp_hist.iter().map(|t| (*t / 100.0).clamp(0.0, 1.0)).collect();
+    while th.len() < 60 {
+        th.insert(0, 0.0);
+    }
+    let mut wh_series: Vec<f32> = st.watts_hist.iter().map(|w| (*w / w_peak).clamp(0.0, 1.0)).collect();
+    while wh_series.len() < 60 {
+        wh_series.insert(0, 0.0);
+    }
+    let plot = rect(chart_r.x + 12.0, chart_r.y + 24.0, chart_r.w - 24.0, chart_r.h - 34.0);
+    ui.p.chart(plot, &wh_series, 1.8, c.accent, true);
+    ui.p.chart(plot, &th, 1.8, t_col, false);
+    // Compact chart legend
+    let mut leg = rect(chart_r.x + 12.0, chart_r.y + 6.0, chart_r.w - 24.0, 15.0);
+    ui.right(&format!("100°C · {:.0} W", w_peak), leg.cut_right(92.0), 10.5, 400, c.faint);
+    ui.p.circle(leg.x + 4.0, leg.cy(), 3.2, t_col);
+    leg.cut_left(12.0);
+    let t_lbl = max_t.map(temp_c).unwrap_or_else(|| "—".into());
+    let tw = ui.p.measure(&t_lbl, 11.0, 600) + 10.0;
+    ui.text(&t_lbl, leg.cut_left(tw), 11.0, 600, c.dim);
+    ui.p.circle(leg.x + 4.0, leg.cy(), 3.2, c.accent);
+    leg.cut_left(12.0);
+    ui.text(&total, leg, 11.0, 600, c.dim);
+
     // CPU card
     let r = a.cut_top(82.0);
     a.cut_top(10.0);
@@ -189,7 +226,12 @@ fn sensors_panel(ui: &mut Ui, mut a: Rect) {
     let mut head = q.cut_top(20.0);
     ui.p.icon(g::CPU, head.cut_left(18.0), 14.0, c.accent);
     head.cut_left(6.0);
-    ui.right(&percent(st.stats.cpu), head.cut_right(44.0), 12.5, 600, c.dim);
+    let cpu_right = match s.cpu_ghz {
+        Some(g) => format!("{} · {}", ghz(g), percent(st.stats.cpu)),
+        None => percent(st.stats.cpu),
+    };
+    let crw = ui.p.measure(&cpu_right, 12.5, 600) + 4.0;
+    ui.right(&cpu_right, head.cut_right(crw), 12.5, 600, c.dim);
     ui.text("CPU", head, 13.5, 600, c.text);
     q.cut_top(6.0);
     let cols = q.columns(2, 10.0);
@@ -233,8 +275,9 @@ fn sensors_panel(ui: &mut Ui, mut a: Rect) {
         ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), b.h), 3.0, load_color(&c, v));
     }
 
-    // Total power card
-    let r = a.cut_top(68.0);
+    // Total power + battery health card
+    let bh = st.battery_health;
+    let r = a.cut_top(if bh.is_some() { 86.0 } else { 68.0 });
     ui.card(r);
     let mut q = r.inset(14.0, 11.0);
     let mut head = q.cut_top(22.0);
@@ -254,7 +297,22 @@ fn sensors_panel(ui: &mut Ui, mut a: Rect) {
         let lbl = if w < 0.0 { tr("Discharging") } else { tr("Charging") };
         parts.push(format!("{lbl} {}", watts(w.abs())));
     }
-    ui.text(&parts.join(" · "), q, 12.0, 400, c.dim);
+    ui.text(&parts.join(" · "), q.cut_top(18.0), 12.0, 400, c.dim);
+    if let Some(h) = bh {
+        q.cut_top(2.0);
+        let cyc = if h.cycles > 0 { format!(" · {} {}", h.cycles, tr("cycles")) } else { String::new() };
+        let line = format!("{}: {}% ({} / {}{})", tr("Battery health"), h.health_pct(), wh(h.full_mwh), wh(h.design_mwh), cyc);
+        ui.text(&line, q, 11.5, 400, c.faint);
+    }
+
+    // 1-click Power Mode selector
+    if let Some(m) = st.mode {
+        a.cut_top(10.0);
+        ui.text(tr("Mode"), a.cut_top(20.0).inset(4.0, 0.0), 12.0, 600, c.dim);
+        a.cut_top(2.0);
+        let items: Vec<_> = [Mode::Efficiency, Mode::Balanced, Mode::Performance].into_iter().map(|x| (super::quick::mode_name(x).to_string(), x == m, Act::Mode(x))).collect();
+        ui.segments(a.cut_top(36.0), &items);
+    }
 
     if s.cpu_temp.is_none() {
         a.cut_top(8.0);

@@ -1,5 +1,5 @@
 //! Quick settings: what the status island grows into.
-use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
+use super::bar::{battery_glyph, net_glyph, percent, volume_glyph, wh};
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::i18n::tr;
@@ -60,7 +60,16 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
-        Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
+        Quick::Power => {
+            PAD * 2.0
+                + 48.0
+                + if st.battery.is_some() { 76.0 } else { 0.0 }
+                + if st.battery.is_some() && st.battery_health.is_some() { 76.0 } else { 0.0 }
+                + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 }
+                + 28.0
+                + st.plans.len() as f32 * 42.0
+                + 44.0
+        }
     };
     (W, h.min(ctx.h - 24.0))
 }
@@ -326,6 +335,27 @@ fn power(ui: &mut Ui, mut a: Rect) {
             b.minutes.map_or(tr("On battery").to_string(), |m| format!("{} {}", smooth_core::date::span(m as i64 * 60), tr("left")))
         };
         ui.text(&sub, rect(r.x, r.cy() + 2.0, r.w, 18.0), 12.5, 400, c.dim);
+        if let Some(h) = st.battery_health {
+            let hr = a.cut_top(64.0);
+            a.cut_top(12.0);
+            ui.card(hr);
+            let mut q = hr.inset(14.0, 11.0);
+            let pct = h.health_pct();
+            let col = if pct >= 80 {
+                c.good
+            } else if pct >= 60 {
+                c.warn
+            } else {
+                c.bad
+            };
+            let mut top = q.cut_top(20.0);
+            ui.right(&format!("{pct}%"), top.cut_right(48.0), 13.5, 600, col);
+            ui.text(tr("Battery health"), top, 13.0, 600, c.text);
+            q.cut_top(4.0);
+            let cyc = if h.cycles > 0 { format!(" · {} {}", h.cycles, tr("cycles")) } else { String::new() };
+            let detail = format!("{} / {} · {} {}%{}", wh(h.full_mwh), wh(h.design_mwh), tr("Wear"), h.wear_pct(), cyc);
+            ui.text(&detail, q, 11.5, 400, c.dim);
+        }
     }
     if let Some(m) = st.mode {
         ui.text(tr("Mode"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);

@@ -620,6 +620,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         sensors: os::sensors::Sensors {
             cpu_temp: Some(64.0),
             cpu_watts: Some(21.4),
+            cpu_ghz: Some(3.45),
             gpu_name: "RTX 3070 Laptop GPU".into(),
             gpu_load: Some(0.28),
             gpu_temp: Some(52.0),
@@ -627,8 +628,12 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
             gpu_mem_used: 2 * GB,
             gpu_mem_total: 8 * GB,
             battery_watts: None,
+            battery_health: Some(os::sensors::BatteryHealth { design_mwh: 80_000, full_mwh: 70_550, cycles: 170 }),
         },
     };
+    st.battery_health = st.stats.sensors.battery_health;
+    st.temp_hist = (0..60).map(|i| 54.0 + 12.0 * (i as f32 * 0.14).sin().abs()).collect();
+    st.watts_hist = (0..60).map(|i| 28.0 + 18.0 * (i as f32 * 0.22).cos().abs()).collect();
     st.cpu = (0..60).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 }).collect();
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
     st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]

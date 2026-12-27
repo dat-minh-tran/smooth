@@ -370,8 +370,17 @@ pub struct State {
 
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
+    /// Last 60 samples of max(CPU, GPU) temperature in °C.
+    pub temp_hist: VecDeque<f32>,
+    /// Last 60 samples of total CPU+GPU power draw in watts.
+    pub watts_hist: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
+    /// Cached battery health (design vs full capacity, cycles).
+    pub battery_health: Option<os::sensors::BatteryHealth>,
+    /// USD-based currency exchange rates for Start search conversions.
+    pub rates: HashMap<String, f64>,
+    pub rates_fetched: bool,
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
@@ -405,6 +414,8 @@ pub struct State {
     pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
     pub field: Option<Field>,
+    /// Active IME composing text for `field`.
+    pub ime: String,
     pub results: Vec<Hit>,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
@@ -459,8 +470,13 @@ impl State {
             in_use: Default::default(),
             stats: Default::default(),
             cpu: Default::default(),
+            temp_hist: Default::default(),
+            watts_hist: Default::default(),
             traffic: Default::default(),
             top: vec![],
+            battery_health: None,
+            rates: smooth_core::convert::default_rates(),
+            rates_fetched: false,
             notes: vec![],
             notes_denied: false,
             toast: None,
@@ -488,6 +504,7 @@ impl State {
             month: false,
             drafts: Default::default(),
             field: None,
+            ime: String::new(),
             results: vec![],
             clips: vec![],
             sort: Sort::All,

@@ -75,6 +75,8 @@ impl App {
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
             Ev::Key(k) => self.key_down(k),
             Ev::Char(c) => self.typed(c),
+            Ev::ImeCompose(s) => self.ime_compose(s),
+            Ev::ImeCommit(s) => self.ime_commit(s),
             _ => {}
         }
     }
@@ -664,6 +666,7 @@ impl App {
             return;
         }
         self.commit_field();
+        self.st.ime.clear();
         self.st.field = f;
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
@@ -722,8 +725,38 @@ impl App {
             self.set_field(self.home_field());
         }
         let Some(f) = self.st.field else { return };
+        self.st.ime.clear();
         self.show_focus(None);
         self.st.drafts.entry(f).or_default().insert(c.encode_utf8(&mut [0; 4]));
+        self.dirty |= topic::EDIT;
+        self.edited(f);
+    }
+    fn ime_compose(&mut self, s: String) {
+        if self.shown.menu.is_some() {
+            return;
+        }
+        if self.st.field.is_none() && !s.is_empty() {
+            self.set_field(self.home_field());
+        }
+        if self.st.field.is_none() {
+            return;
+        }
+        self.st.ime = s;
+        self.show_focus(None);
+        self.dirty |= topic::EDIT;
+    }
+    fn ime_commit(&mut self, s: String) {
+        self.st.ime.clear();
+        if s.is_empty() || self.shown.menu.is_some() {
+            self.dirty |= topic::EDIT;
+            return;
+        }
+        if self.st.field.is_none() {
+            self.set_field(self.home_field());
+        }
+        let Some(f) = self.st.field else { return };
+        self.show_focus(None);
+        self.st.drafts.entry(f).or_default().insert(&s);
         self.dirty |= topic::EDIT;
         self.edited(f);
     }
@@ -731,7 +764,12 @@ impl App {
     pub fn edited(&mut self, f: Field) {
         match f {
             Field::Search => {
-                (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                let q = self.st.draft(f).to_string();
+                if !self.st.rates_fetched && smooth_core::convert::eval(&q, &self.st.rates).is_some_and(|a| a.is_currency) {
+                    self.st.rates_fetched = true;
+                    crate::jobs::rates(&self.link);
+                }
+                (self.st.results, self.st.selected) = (crate::search::results(&self.st, &q), 0);
                 self.later(Tick::Files, 120);
                 self.dirty |= topic::SEARCH;
             }
@@ -799,6 +837,9 @@ impl App {
             VK_RETURN | VK_SPACE if self.focus.is_some() => return self.press_focus(false),
             VK_APPS | VK_F10 if (k == VK_APPS || shift) && !menu => return self.press_focus(true),
             _ => {}
+        }
+        if k == VK_BACK && self.st.field.is_none() && self.focus.is_none() {
+            self.set_field(self.home_field());
         }
         if let (Some(f), None) = (self.st.field, self.focus) {
             if self.edit_key(f, k, ctrl, shift) {

@@ -4,7 +4,8 @@ use crate::state::*;
 use crate::ui::*;
 use smooth_compose::Align;
 use smooth_core::date::{clock, countdown, minutes};
-use smooth_core::i18n::{capital, long_date, month, tr, weekday_short};
+use smooth_core::i18n::{capital, locale, long_date, month, tr, weekday_short, Locale};
+use smooth_core::lunar;
 use smooth_core::stash::StashKind;
 use smooth_core::{rect, Rect};
 
@@ -51,7 +52,8 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         y += 36.0 + 10.0 + LIST + 10.0;
     }
     if h.calendar {
-        y += 34.0 + 22.0 + weeks(st) as f32 * 40.0 + 8.0 + agenda_height(st) + 8.0 + 40.0 + PAD - 4.0;
+        let row_h = if locale() == Locale::Vi { 46.0 } else { 40.0 };
+        y += 34.0 + 22.0 + weeks(st) as f32 * row_h + 8.0 + agenda_height(st) + 8.0 + 40.0 + PAD - 4.0;
     }
     (W, y.min(ctx.h - 24.0))
 }
@@ -69,7 +71,8 @@ pub fn draw(ui: &mut Ui) {
     ui.right(&time, head.cut_right(w), 30.0, 600, c.text);
     head.cut_right(10.0);
     ui.text(&greeting(st), rect(head.x, head.y + 2.0, head.w, 26.0), 19.0, 600, c.text);
-    ui.text(&capital(&long_date(st.today())), rect(head.x, head.y + 28.0, head.w, 18.0), 12.5, 400, c.dim);
+    let sub = if locale() == Locale::Vi { format!("{} · {} {}", capital(&long_date(st.today())), tr("Lunar:"), lunar::of(st.today()).long_vi()) } else { capital(&long_date(st.today())) };
+    ui.text(&sub, rect(head.x, head.y + 28.0, head.w, 18.0), 12.5, 400, c.dim);
 
     if h.media && st.track.is_some() {
         media(ui, a.cut_top(116.0));
@@ -342,11 +345,13 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     for (i, r) in names.into_iter().enumerate() {
         ui.center(weekday_short(first.add(i as i64).weekday()).trim_end_matches('.'), r, 11.5, 400, c.faint);
     }
+    let vi = locale() == Locale::Vi;
+    let row_h = if vi { 46.0 } else { 40.0 };
     for week in 0..weeks(st) {
-        for (i, r) in a.cut_top(40.0).inset(0.0, 1.0).columns(7, 4.0).into_iter().enumerate() {
+        for (i, r) in a.cut_top(row_h).inset(0.0, 1.0).columns(7, 4.0).into_iter().enumerate() {
             let d = first.add((week * 7 + i) as i64);
             let on = d == st.day;
-            let q = r.center(36.0, 36.0);
+            let q = if vi { r.center(40.0, 42.0) } else { r.center(36.0, 36.0) };
             if on {
                 ui.p.fill(q, 12.0, c.accent);
             } else if d == today {
@@ -359,12 +364,27 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
             } else {
                 c.text
             };
-            ui.center(&d.d.to_string(), rect(q.x, q.y - 1.0, q.w, q.h - 4.0), 13.5, 600, col);
+            if vi {
+                let lu = lunar::of(d);
+                ui.center(&d.d.to_string(), rect(q.x, q.y + 2.0, q.w, 18.0), 13.0, 600, col);
+                let lcol = if on {
+                    c.on_accent.alpha(0.85)
+                } else if lu.special() && (!st.month || d.m == st.day.m) {
+                    c.accent
+                } else {
+                    c.faint
+                };
+                ui.center(&lu.short(), rect(q.x, q.y + 20.0, q.w, 13.0), 9.5, if lu.special() { 600 } else { 400 }, lcol);
+            } else {
+                ui.center(&d.d.to_string(), rect(q.x, q.y - 1.0, q.w, q.h - 4.0), 13.5, 600, col);
+            }
             for k in 0..st.agenda(d).len().min(3) {
                 let n = st.agenda(d).len().min(3) as f32;
-                ui.p.circle(q.cx() + (k as f32 - (n - 1.0) / 2.0) * 5.0, q.bottom() - 6.5, 1.7, if on { c.on_accent } else { c.accent });
+                let dy = if vi { 4.5 } else { 6.5 };
+                ui.p.circle(q.cx() + (k as f32 - (n - 1.0) / 2.0) * 5.0, q.bottom() - dy, 1.6, if on { c.on_accent } else { c.accent });
             }
-            ui.spot(q, &long_date(d), 12.0, Act::Day(d)).role = Role::Radio(on);
+            let spot_label = if vi { format!("{} ({})", long_date(d), lunar::of(d).long_vi()) } else { long_date(d) };
+            ui.spot(q, &spot_label, 12.0, Act::Day(d)).role = Role::Radio(on);
         }
     }
     a.cut_top(8.0);

@@ -3,7 +3,7 @@ use crate::state::*;
 use crate::ui::g;
 use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
-use smooth_core::{calc, quickadd, search};
+use smooth_core::{calc, convert, quickadd, search};
 
 /// Pages of Windows settings people look for, with words they might type.
 const PAGES: &[(&str, &str, char)] = &[
@@ -105,6 +105,10 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         let s = calc::show(x);
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
+    if let Some(ans) = convert::eval(q, &st.rates) {
+        let kind = if ans.is_currency { tr("Currency") } else { tr("Convert") };
+        v.push(hit(&ans.display, &ans.detail, IconRef::Glyph(g::CALC), kind, Act::Copy(ans.copy), 1000));
+    }
     let words: Vec<&str> = q.split_whitespace().collect();
     let timer_rest = match words.as_slice() {
         [a, rest @ ..] if !rest.is_empty() && matches!(a.to_lowercase().as_str(), "timer" | "minutnik" | "hengio") => Some(rest),
@@ -200,6 +204,7 @@ mod tests {
         let first = |q: &str| results(&st, q)[0].title.clone();
         assert_eq!(first("notep"), "Notepad");
         assert_eq!(first("2+2*3"), "8");
+        assert_eq!(first("30c sang f"), "86°F");
         assert_eq!(first("timer 10"), "Timer 10m");
         assert_eq!(first("hẹn giờ 10"), "Timer 10m");
         assert_eq!(first("yt lofi beats"), "YouTube: lofi beats");

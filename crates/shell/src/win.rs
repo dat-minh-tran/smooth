@@ -10,6 +10,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -32,6 +33,10 @@ pub enum Ev {
     Wheel(isize, i32, i32, i32),
     Key(u16),
     Char(char),
+    /// Active IME preedit text (e.g. Windows Vietnamese Telex/VNI while composing).
+    ImeCompose(String),
+    /// Final committed text from IME (`GCS_RESULTSTR`).
+    ImeCommit(String),
     Active(isize, bool),
     /// The shell hook: code and window.
     Shell(u32, isize),
@@ -113,6 +118,27 @@ fn call_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("SmoothShellCall")) }
 }
 
+unsafe fn ime_string(h: HWND, flag: IME_COMPOSITION_STRING) -> Option<String> {
+    unsafe {
+        let imc = ImmGetContext(h);
+        if imc.is_invalid() {
+            return None;
+        }
+        let bytes = ImmGetCompositionStringW(imc, flag, None, 0);
+        let out = if bytes > 0 {
+            let mut buf = vec![0u16; (bytes as usize) / 2];
+            let got = ImmGetCompositionStringW(imc, flag, Some(buf.as_mut_ptr() as _), bytes as u32);
+            (got >= 0).then(|| String::from_utf16_lossy(&buf[..(got as usize) / 2]))
+        } else if bytes == 0 {
+            Some(String::new())
+        } else {
+            None
+        };
+        let _ = ImmReleaseContext(h, imc);
+        out
+    }
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let me = id(h);
@@ -151,6 +177,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // Let Windows IME process keys during Vietnamese/CJK composition.
+                if w.0 == VK_PROCESSKEY.0 as usize {
+                    return DefWindowProcW(h, m, w, l);
+                }
                 push(Ev::Key(w.0 as u16));
                 // Alt+F4 must reach nobody, F10 must not open a menu.
                 if m == WM_KEYDOWN {
@@ -158,6 +188,41 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
             }
             WM_SYSCOMMAND | WM_CLOSE => return LRESULT(0),
+            WM_IME_STARTCOMPOSITION => return LRESULT(0),
+            WM_IME_COMPOSITION => {
+                let flags = l.0 as u32;
+                let mut handled = false;
+                if flags & GCS_RESULTSTR.0 != 0 {
+                    if let Some(s) = ime_string(h, GCS_RESULTSTR) {
+                        push(Ev::ImeCommit(s));
+                    }
+                    push(Ev::ImeCompose(String::new()));
+                    handled = true;
+                }
+                if flags & GCS_COMPSTR.0 != 0 {
+                    if let Some(s) = ime_string(h, GCS_COMPSTR) {
+                        push(Ev::ImeCompose(s));
+                    }
+                    handled = true;
+                }
+                if handled {
+                    return LRESULT(0);
+                }
+                return DefWindowProcW(h, m, w, l);
+            }
+            WM_IME_ENDCOMPOSITION => {
+                push(Ev::ImeCompose(String::new()));
+                return LRESULT(0);
+            }
+            WM_UNICHAR => {
+                if w.0 == UNICODE_NOCHAR as usize {
+                    return LRESULT(1);
+                }
+                if let Some(c) = char::from_u32(w.0 as u32) {
+                    push(Ev::Char(c));
+                }
+                return LRESULT(0);
+            }
             WM_CHAR => {
                 let u = w.0 as u16;
                 if (0xD800..0xDC00).contains(&u) {

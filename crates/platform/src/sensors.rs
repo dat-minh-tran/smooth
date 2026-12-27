@@ -7,9 +7,34 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Power::*;
+use windows::Win32::System::SystemInformation::*;
+use windows::Win32::System::IO::DeviceIoControl;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatteryHealth {
+    /// Design capacity in mWh (e.g. 80_000 = 80.0 Wh).
+    pub design_mwh: u32,
+    /// Full-charged capacity in mWh (e.g. 70_550 = 70.6 Wh).
+    pub full_mwh: u32,
+    /// Charge cycle count (0 if not reported).
+    pub cycles: u32,
+}
+
+impl BatteryHealth {
+    pub fn health_pct(self) -> u32 {
+        if self.design_mwh == 0 {
+            return 100;
+        }
+        ((self.full_mwh as f64 / self.design_mwh as f64) * 100.0).round().clamp(0.0, 100.0) as u32
+    }
+    pub fn wear_pct(self) -> u32 {
+        100u32.saturating_sub(self.health_pct())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Sensors {
@@ -17,6 +42,8 @@ pub struct Sensors {
     pub cpu_temp: Option<f32>,
     /// CPU package power draw in watts.
     pub cpu_watts: Option<f32>,
+    /// Live CPU frequency in GHz (including turbo boost).
+    pub cpu_ghz: Option<f32>,
     /// Short GPU name (e.g. "RTX 3070 Laptop GPU").
     pub gpu_name: String,
     /// GPU load, 0–1.
@@ -29,6 +56,8 @@ pub struct Sensors {
     pub gpu_mem_total: u64,
     /// Battery net power rate in watts: negative when discharging, positive when charging.
     pub battery_watts: Option<f32>,
+    /// Battery capacity health (design vs full charge, cycles).
+    pub battery_health: Option<BatteryHealth>,
 }
 
 impl Sensors {
@@ -41,12 +70,23 @@ impl Sensors {
             (None, None) => None,
         }
     }
+    /// Highest known temperature between CPU and GPU, in °C.
+    pub fn max_temp(&self) -> Option<f32> {
+        match (self.cpu_temp, self.gpu_temp) {
+            (Some(c), Some(g)) => Some(c.max(g)),
+            (Some(c), None) => Some(c),
+            (None, Some(g)) => Some(g),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Reader {
     nvml: Option<Nvml>,
     pdh: Option<Pdh>,
+    health: Option<BatteryHealth>,
+    ticks: u32,
     inited: bool,
 }
 
@@ -56,6 +96,12 @@ impl Reader {
             self.inited = true;
             self.nvml = Nvml::open();
             self.pdh = Pdh::open();
+            self.health = battery_health();
+        } else {
+            self.ticks = self.ticks.wrapping_add(1);
+            if self.ticks.is_multiple_of(60) {
+                self.health = battery_health();
+            }
         }
         let mut s = Sensors::default();
         if let Some(n) = &self.nvml {
@@ -63,6 +109,9 @@ impl Reader {
         }
         if let Some(p) = &mut self.pdh {
             p.read(&mut s);
+        }
+        if s.cpu_ghz.is_none() {
+            s.cpu_ghz = cpu_mhz().map(|(cur, _)| cur as f32 / 1000.0);
         }
         if s.cpu_temp.is_none() {
             s.cpu_temp = core_temp_shm();
@@ -77,6 +126,7 @@ impl Reader {
             }
         }
         s.battery_watts = battery_watts();
+        s.battery_health = self.health;
         s
     }
 }
@@ -227,6 +277,8 @@ struct Pdh {
     _lib: HMODULE,
     query: *mut c_void,
     cpu_power: *mut c_void,
+    cpu_perf: *mut c_void,
+    base_mhz: u32,
     thermal: *mut c_void,
     thermal_hp: bool,
     collect: PdhCollectQueryData,
@@ -262,20 +314,22 @@ impl Pdh {
             if cpu_power.is_null() {
                 cpu_power = add(r"\Energy Meter(_Total)\Power");
             }
+            let base_mhz = cpu_mhz().map_or(0, |(_, max)| max);
+            let cpu_perf = if base_mhz > 0 { add(r"\Processor Information(_Total)\% Processor Performance") } else { null_mut() };
             let mut thermal_hp = true;
             let mut thermal = add(r"\Thermal Zone Information(\_TZ.TZ00)\High Precision Temperature");
             if thermal.is_null() {
                 thermal_hp = false;
                 thermal = add(r"\Thermal Zone Information(\_TZ.TZ00)\Temperature");
             }
-            if cpu_power.is_null() && thermal.is_null() {
+            if cpu_power.is_null() && cpu_perf.is_null() && thermal.is_null() {
                 let _ = close(query);
                 let _ = FreeLibrary(lib);
                 return None;
             }
             // Prime the first sample so the next poll returns a rate immediately.
             let _ = collect(query);
-            Some(Self { _lib: lib, query, cpu_power, thermal, thermal_hp, collect, get_val, close })
+            Some(Self { _lib: lib, query, cpu_power, cpu_perf, base_mhz, thermal, thermal_hp, collect, get_val, close })
         }
     }
     fn read(&mut self, out: &mut Sensors) {
@@ -288,6 +342,16 @@ impl Pdh {
                 let mut kind = 0u32;
                 if (self.get_val)(self.cpu_power, PDH_FMT_DOUBLE, &mut kind, &mut v) == 0 && v.status == 0 && v.val > 0.0 && v.val < 1_000_000.0 {
                     out.cpu_watts = Some((v.val / 1000.0) as f32);
+                }
+            }
+            if !self.cpu_perf.is_null() && self.base_mhz > 0 {
+                let mut v = PdhFmtDouble::default();
+                let mut kind = 0u32;
+                if (self.get_val)(self.cpu_perf, PDH_FMT_DOUBLE, &mut kind, &mut v) == 0 && v.status == 0 && v.val > 1.0 && v.val < 500.0 {
+                    let ghz = (self.base_mhz as f64 * (v.val / 100.0) / 1000.0) as f32;
+                    if (0.2..10.0).contains(&ghz) {
+                        out.cpu_ghz = Some(ghz);
+                    }
                 }
             }
             if !self.thermal.is_null() {
@@ -310,6 +374,134 @@ impl Drop for Pdh {
             let _ = (self.close)(self.query);
             let _ = FreeLibrary(self._lib);
         }
+    }
+}
+
+// --- CPU base/current MHz via CallNtPowerInformation(ProcessorInformation) ---
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessorPowerInfo {
+    number: u32,
+    max_mhz: u32,
+    current_mhz: u32,
+    mhz_limit: u32,
+    max_idle_state: u32,
+    current_idle_state: u32,
+}
+
+fn cpu_mhz() -> Option<(u32, u32)> {
+    unsafe {
+        let mut si = SYSTEM_INFO::default();
+        GetSystemInfo(&mut si);
+        let n = (si.dwNumberOfProcessors as usize).clamp(1, 256);
+        let mut buf = vec![ProcessorPowerInfo::default(); n];
+        let status = CallNtPowerInformation(ProcessorInformation, None, 0, Some(buf.as_mut_ptr() as _), (n * size_of::<ProcessorPowerInfo>()) as u32);
+        if status != STATUS_SUCCESS {
+            return None;
+        }
+        let (mut cur, mut max) = (0u32, 0u32);
+        for p in &buf {
+            cur = cur.max(p.current_mhz);
+            max = max.max(p.max_mhz);
+        }
+        (max > 0).then_some((cur, max))
+    }
+}
+
+// --- Battery health (Design vs Full capacity, cycles) via setupapi.dll + IOCTL ---
+
+#[repr(C)]
+struct SpDevIfaceData {
+    cb_size: u32,
+    guid: GUID,
+    flags: u32,
+    reserved: usize,
+}
+#[repr(C)]
+struct BatteryQueryInfo {
+    tag: u32,
+    level: u32,
+    at_rate: i32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct BatteryInfo {
+    capabilities: u32,
+    technology: u8,
+    _pad: [u8; 3],
+    chemistry: [u8; 4],
+    designed_capacity: u32,
+    full_charged_capacity: u32,
+    default_alert1: u32,
+    default_alert2: u32,
+    critical_bias: u32,
+    cycle_count: u32,
+}
+
+type SetupDiGetClassDevsW = unsafe extern "system" fn(*const GUID, *const u16, HWND, u32) -> isize;
+type SetupDiEnumDeviceInterfaces = unsafe extern "system" fn(isize, *const c_void, *const GUID, u32, *mut SpDevIfaceData) -> i32;
+type SetupDiGetDeviceInterfaceDetailW = unsafe extern "system" fn(isize, *const SpDevIfaceData, *mut u8, u32, *mut u32, *mut c_void) -> i32;
+type SetupDiDestroyDeviceInfoList = unsafe extern "system" fn(isize) -> i32;
+
+/// Query primary battery design capacity, full-charged capacity, and cycle count without admin rights.
+pub fn battery_health() -> Option<BatteryHealth> {
+    const GUID_BATTERY: GUID = GUID::from_u128(0x72631e54_78a4_11d0_bcf7_00aa00b7b32a);
+    const DIGCF_PRESENT_INTERFACE: u32 = 0x12;
+    const IOCTL_BATTERY_QUERY_TAG: u32 = 0x29_4040;
+    const IOCTL_BATTERY_QUERY_INFORMATION: u32 = 0x29_4044;
+    unsafe {
+        let lib = LoadLibraryExW(w!("setupapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let get_devs: SetupDiGetClassDevsW = std::mem::transmute(GetProcAddress(lib, s!("SetupDiGetClassDevsW"))?);
+        let enum_if: SetupDiEnumDeviceInterfaces = std::mem::transmute(GetProcAddress(lib, s!("SetupDiEnumDeviceInterfaces"))?);
+        let get_det: SetupDiGetDeviceInterfaceDetailW = std::mem::transmute(GetProcAddress(lib, s!("SetupDiGetDeviceInterfaceDetailW"))?);
+        let destroy: SetupDiDestroyDeviceInfoList = std::mem::transmute(GetProcAddress(lib, s!("SetupDiDestroyDeviceInfoList"))?);
+        let set = get_devs(&GUID_BATTERY, std::ptr::null(), HWND::default(), DIGCF_PRESENT_INTERFACE);
+        if set == -1 || set == 0 {
+            let _ = FreeLibrary(lib);
+            return None;
+        }
+        let mut out = None;
+        let mut did = SpDevIfaceData { cb_size: size_of::<SpDevIfaceData>() as u32, guid: GUID::zeroed(), flags: 0, reserved: 0 };
+        if enum_if(set, std::ptr::null(), &GUID_BATTERY, 0, &mut did) != 0 {
+            let mut req = 0u32;
+            let _ = get_det(set, &did, null_mut(), 0, &mut req, null_mut());
+            if req > 8 && req < 4096 {
+                let mut buf = vec![0u8; req as usize];
+                let cb_det: u32 = if size_of::<usize>() == 8 { 8 } else { 6 };
+                buf[..4].copy_from_slice(&cb_det.to_ne_bytes());
+                if get_det(set, &did, buf.as_mut_ptr(), req, &mut req, null_mut()) != 0 {
+                    let path_ptr = buf.as_ptr().add(4) as *const u16;
+                    if let Ok(h) = CreateFileW(PCWSTR(path_ptr), FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None) {
+                        let (mut wait, mut tag, mut ret) = (0u32, 0u32, 0u32);
+                        if DeviceIoControl(h, IOCTL_BATTERY_QUERY_TAG, Some(&mut wait as *mut _ as _), 4, Some(&mut tag as *mut _ as _), 4, Some(&mut ret), None).is_ok() && tag != 0 {
+                            let mut q = BatteryQueryInfo { tag, level: 0, at_rate: 0 };
+                            let mut bi = BatteryInfo::default();
+                            if DeviceIoControl(
+                                h,
+                                IOCTL_BATTERY_QUERY_INFORMATION,
+                                Some(&mut q as *mut _ as _),
+                                size_of::<BatteryQueryInfo>() as u32,
+                                Some(&mut bi as *mut _ as _),
+                                size_of::<BatteryInfo>() as u32,
+                                Some(&mut ret),
+                                None,
+                            )
+                            .is_ok()
+                                && bi.designed_capacity > 0
+                                && bi.full_charged_capacity > 0
+                            {
+                                out = Some(BatteryHealth { design_mwh: bi.designed_capacity, full_mwh: bi.full_charged_capacity, cycles: bi.cycle_count });
+                            }
+                        }
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+        let _ = destroy(set);
+        let _ = FreeLibrary(lib);
+        out
     }
 }
 
@@ -470,5 +662,7 @@ mod tests {
         let s = Sensors { cpu_watts: Some(20.5), gpu_watts: Some(12.5), ..Default::default() };
         assert_eq!(s.total_watts(), Some(33.0));
         assert_eq!(Sensors::default().total_watts(), None);
+        let bh = BatteryHealth { design_mwh: 80_000, full_mwh: 70_550, cycles: 170 };
+        assert_eq!((bh.health_pct(), bh.wear_pct()), (88, 12));
     }
 }
